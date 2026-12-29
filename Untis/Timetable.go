@@ -99,8 +99,10 @@ func Timetable(cookies []*http.Cookie, userID string) {
 		return
 	}
 
-	today := GetTime().Format("20060102")
-	g := getTimetable{"2023-05-06 15:44:22.215292", "getTimetable", params{today, today, loginResult.PersonID, loginResult.PersonType}, "2.0"}
+	weekStart, weekEnd := GetTimetableWeek(GetTime())
+	startDate := weekStart.Format("20060102")
+	endDate := weekEnd.Format("20060102")
+	g := getTimetable{"2023-05-06 15:44:22.215292", "getTimetable", params{startDate, endDate, loginResult.PersonID, loginResult.PersonType}, "2.0"}
 	timetablesJson, err := json.Marshal(g)
 	if err != nil {
 		log.Printf("Error marshaling timetable request: %v", err)

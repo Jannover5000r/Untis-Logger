@@ -37,14 +37,100 @@ type NamedTimetableEntry struct {
 
 var location *time.Location
 
-// lessonKey creates a stable key for a lesson (date + time + subject)
-func lessonKey(e NamedTimetableEntry) string {
-	subject := "unknown"
-	if len(e.Su) > 0 {
-		subject = e.Su[0]
+// timeslotKey creates a stable key for a lesson timeslot (date + start + end)
+func timeslotKey(e NamedTimetableEntry) string {
+	return e.Date + "|" + e.StartTime + "|" + e.EndTime
+}
+
+// isCancelled reports whether a lesson entry is marked as cancelled.
+func isCancelled(e NamedTimetableEntry) bool {
+	code := strings.ToLower(strings.TrimSpace(e.Code))
+	return code == "cancelled" || code == "canceled"
+}
+
+// preferLesson picks which lesson to use when WebUntis returns multiple
+// entries for the same timeslot (e.g. a cancelled lesson plus its replacement).
+// A non-cancelled lesson always takes precedence.
+func preferLesson(current, candidate NamedTimetableEntry) NamedTimetableEntry {
+	if isCancelled(current) && !isCancelled(candidate) {
+		return candidate
 	}
-	// Include date for multi-day accuracy (e.g., Monday vs Tuesday)
-	return e.Date + "|" + e.StartTime + "|" + subject
+	if !isCancelled(current) && isCancelled(candidate) {
+		return current
+	}
+	// Same cancellation state: prefer the entry with more useful information.
+	if len(current.Su) == 0 && len(candidate.Su) > 0 {
+		return candidate
+	}
+	if len(current.Ro) == 0 && len(candidate.Ro) > 0 {
+		return candidate
+	}
+	return candidate
+}
+
+func parseEntryDate(date string) (time.Time, error) {
+	return time.ParseInLocation("02-01-2006", date, Untis.Location)
+}
+
+func dateInWeek(date string, weekStart, weekEnd time.Time) bool {
+	t, err := parseEntryDate(date)
+	if err != nil {
+		return false
+	}
+	end := time.Date(weekEnd.Year(), weekEnd.Month(), weekEnd.Day(), 0, 0, 0, 0, weekEnd.Location()).AddDate(0, 0, 1)
+	return !t.Before(weekStart) && t.Before(end)
+}
+
+func formatLessonDate(date string) string {
+	t, err := parseEntryDate(date)
+	if err != nil {
+		return date
+	}
+	return t.Format("Mon 02-01-2006")
+}
+
+// buildTimeslotMap reduces a timetable to one effective lesson per timeslot,
+// ignoring entries outside the requested week and preferring non-cancelled lessons.
+func buildTimeslotMap(entries []NamedTimetableEntry, weekStart, weekEnd time.Time) map[string]NamedTimetableEntry {
+	m := make(map[string]NamedTimetableEntry)
+	for _, e := range entries {
+		if !dateInWeek(e.Date, weekStart, weekEnd) {
+			continue
+		}
+		key := timeslotKey(e)
+		if existing, ok := m[key]; ok {
+			m[key] = preferLesson(existing, e)
+		} else {
+			m[key] = e
+		}
+	}
+	return m
+}
+
+// loadTodayEffectiveEntries loads the timetable file and returns one effective
+// (non-cancelled where possible) lesson per start time for today.
+func loadTodayEffectiveEntries(path string) (map[string]NamedTimetableEntry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var table []NamedTimetableEntry
+	if err := json.Unmarshal(data, &table); err != nil {
+		return nil, err
+	}
+	today := Untis.GetTime().Format("02-01-2006")
+	byStartTime := make(map[string]NamedTimetableEntry)
+	for _, entry := range table {
+		if entry.Date != today {
+			continue
+		}
+		if existing, ok := byStartTime[entry.StartTime]; ok {
+			byStartTime[entry.StartTime] = preferLesson(existing, entry)
+		} else {
+			byStartTime[entry.StartTime] = entry
+		}
+	}
+	return byStartTime, nil
 }
 
 // getSubject returns the first subject or "Free period"
@@ -133,6 +219,7 @@ func initUpdate() {
 
 func scheduleTimetableUpdate() {
 	prevData := make(map[string][]byte)
+	prevWeek := make(map[string]string)
 
 	// Function to update all users
 	updateAllUsers := func() {
@@ -176,114 +263,75 @@ func scheduleTimetableUpdate() {
 				continue
 			}
 
+			now := Untis.GetTime()
+			weekStart, weekEnd := Untis.GetTimetableWeek(now)
+			weekKey := weekStart.Format("2006-01-02")
+
 			if prev, ok := prevData[acc.UserID]; ok {
+				// If the tracked week changed (e.g. Friday after school or weekend),
+				// adopt the new week's timetable as the baseline without spamming
+				// a notification for every lesson in it.
+				if prevWeek[acc.UserID] != weekKey {
+					prevData[acc.UserID] = data
+					prevWeek[acc.UserID] = weekKey
+					continue
+				}
+
 				if err := json.Unmarshal(prev, &prevEntries); err != nil {
 					log.Printf("Failed to parse previous timetable for user %s: %v", acc.Username, err)
 					prevData[acc.UserID] = data
 					continue
 				}
 
-				// Build maps keyed by a stable lesson identifier
-				currMap := make(map[string]NamedTimetableEntry)
-				prevMap := make(map[string]NamedTimetableEntry)
-				// Also build timeslot-based maps for better exchange detection
-				currTimeslotMap := make(map[string]NamedTimetableEntry)
-				prevTimeslotMap := make(map[string]NamedTimetableEntry)
-
-				// Get current date to filter out new day changes
-				today := Untis.GetTime().Format("02-01-2006")
-				// Get current time to filter any changes to Timetable before 3am so the new day changes stop
-				//
-				now := Untis.GetTime()
 				// If before 1am stop and update userdata
 				if now.Hour() < 1 {
 					prevData[acc.UserID] = data
 					continue
 				}
 
-				for _, e := range currentEntries {
-					key := lessonKey(e)
-					currMap[key] = e
-				}
-				for _, e := range prevEntries {
-					key := lessonKey(e)
-					prevMap[key] = e
-				}
+				currMap := buildTimeslotMap(currentEntries, weekStart, weekEnd)
+				prevMap := buildTimeslotMap(prevEntries, weekStart, weekEnd)
 
 				var changes []string
 
-				// Check for modified or new lessons
+				// Check for modified, exchanged or new lessons
 				for key, curr := range currMap {
-					// Skip lessons that are not for today to avoid new day spam
-					if curr.Date != today {
-						continue
-					}
+					dateLabel := formatLessonDate(curr.Date)
+					subject := getSubject(curr)
 
 					if prev, exists := prevMap[key]; exists {
-						// Existing lesson — check for changes
-						subject := getSubject(curr)
+						// Subject change in the same timeslot (lesson exchange)
+						oldSubject := getSubject(prev)
+						if oldSubject != subject {
+							room := formatRoom(curr.Ro)
+							changes = append(changes, fmt.Sprintf("Lesson exchanged on %s: %s → %s in %s", dateLabel, oldSubject, subject, room))
+						}
 
 						// Room change?
 						if !slicesEqual(prev.Ro, curr.Ro) {
 							oldRoom := formatRoom(prev.Ro)
 							newRoom := formatRoom(curr.Ro)
-							changes = append(changes, fmt.Sprintf("Room changed for %s: %s → %s", subject, oldRoom, newRoom))
-						}
-
-						for _, e := range currentEntries {
-							key := lessonKey(e)
-							currMap[key] = e
-							// Create timeslot key (date + startTime + endTime)
-							timeslotKey := e.Date + "|" + e.StartTime + "|" + e.EndTime
-							currTimeslotMap[timeslotKey] = e
-						}
-						for _, e := range prevEntries {
-							key := lessonKey(e)
-							prevMap[key] = e
-							// Create timeslot key (date + startTime + endTime)
-							timeslotKey := e.Date + "|" + e.StartTime + "|" + e.EndTime
-							prevTimeslotMap[timeslotKey] = e
+							changes = append(changes, fmt.Sprintf("Room changed for %s on %s: %s → %s", subject, dateLabel, oldRoom, newRoom))
 						}
 
 						// Code/status change?
 						if prev.Code != curr.Code {
 							oldStatus := formatStatus(prev.Code)
 							newStatus := formatStatus(curr.Code)
-							changes = append(changes, fmt.Sprintf("Status changed for %s: %s → %s", subject, oldStatus, newStatus))
+							changes = append(changes, fmt.Sprintf("Status changed for %s on %s: %s → %s", subject, dateLabel, oldStatus, newStatus))
 						}
 					} else {
-						// New lesson - but check if it's actually an exchange in the same timeslot
-						timeslotKey := curr.Date + "|" + curr.StartTime + "|" + curr.EndTime
-						if prevInTimeslot, exists := prevTimeslotMap[timeslotKey]; exists {
-							// This is an exchange: old lesson was removed, new one added in same timeslot
-							oldSubject := getSubject(prevInTimeslot)
-							newSubject := getSubject(curr)
-							room := formatRoom(curr.Ro)
-							changes = append(changes, fmt.Sprintf("Lesson exchanged: %s → %s in %s", oldSubject, newSubject, room))
-						} else {
-							// Truly new lesson
-							subject := getSubject(curr)
-							room := formatRoom(curr.Ro)
-							changes = append(changes, fmt.Sprintf("New lesson: %s in %s", subject, room))
-						}
+						// Truly new lesson
+						room := formatRoom(curr.Ro)
+						changes = append(changes, fmt.Sprintf("New lesson on %s: %s in %s", dateLabel, subject, room))
 					}
 				}
 
 				// Check for removed lessons
 				for key, prev := range prevMap {
-					// Skip lessons that were not for today
-					if prev.Date != today {
-						continue
-					}
-
 					if _, exists := currMap[key]; !exists {
 						subject := getSubject(prev)
-						// Check if this removal is part of an exchange (already handled above)
-						timeslotKey := prev.Date + "|" + prev.StartTime + "|" + prev.EndTime
-						if _, newExists := currTimeslotMap[timeslotKey]; !newExists {
-							// Only report as removed if no new lesson took its place
-							changes = append(changes, fmt.Sprintf("Lesson removed: %s", subject))
-						}
+						changes = append(changes, fmt.Sprintf("Lesson removed on %s: %s", formatLessonDate(prev.Date), subject))
 					}
 				}
 
@@ -299,8 +347,9 @@ func scheduleTimetableUpdate() {
 					}
 				}
 			}
-			// Always update prevData
+			// Always update prevData and the tracked week
 			prevData[acc.UserID] = data
+			prevWeek[acc.UserID] = weekKey
 			time.Sleep(3 * time.Second)
 		}
 	}
@@ -497,57 +546,42 @@ func NextCodeForTime(codeByStartTime map[string]string, current string) (string,
 }
 
 func MapTimeToRoom(path string) (map[string]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var table []NamedTimetableEntry
-	err = json.Unmarshal(data, &table)
+	entries, err := loadTodayEffectiveEntries(path)
 	if err != nil {
 		return nil, err
 	}
 	roomByStartTime := make(map[string]string)
-	for _, entry := range table {
+	for startTime, entry := range entries {
 		if len(entry.Ro) > 0 {
-			roomByStartTime[entry.StartTime] = entry.Ro[0]
+			roomByStartTime[startTime] = entry.Ro[0]
 		}
 	}
 	return roomByStartTime, nil
 }
 
 func MapTimeToCode(path string) (map[string]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var table []NamedTimetableEntry
-	err = json.Unmarshal(data, &table)
+	entries, err := loadTodayEffectiveEntries(path)
 	if err != nil {
 		return nil, err
 	}
 	codeByStartTime := make(map[string]string)
-	for _, entry := range table {
+	for startTime, entry := range entries {
 		if len(entry.Code) > 0 {
-			codeByStartTime[entry.StartTime] = entry.Code
+			codeByStartTime[startTime] = entry.Code
 		}
 	}
 	return codeByStartTime, nil
 }
 
 func MapTimeToSubject(path string) (map[string]string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var table []NamedTimetableEntry
-	err = json.Unmarshal(data, &table)
+	entries, err := loadTodayEffectiveEntries(path)
 	if err != nil {
 		return nil, err
 	}
 	subjectByStartTime := make(map[string]string)
-	for _, entry := range table {
+	for startTime, entry := range entries {
 		if len(entry.Su) > 0 {
-			subjectByStartTime[entry.StartTime] = entry.Su[0]
+			subjectByStartTime[startTime] = entry.Su[0]
 		}
 	}
 	return subjectByStartTime, nil
